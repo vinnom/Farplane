@@ -1,0 +1,421 @@
+mod engine;
+mod ffx;
+mod patterns;
+
+use eframe::egui;
+use std::time::{Duration, Instant};
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 720.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Farplane — FFX (Linux)",
+        options,
+        Box::new(|_cc| Ok(Box::new(App::default()))),
+    )
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Party,
+    Items,
+    Equipment,
+    Arena,
+    Boosters,
+}
+
+struct App {
+    game: Option<engine::Game>,
+    status: String,
+    tab: Tab,
+    last_attach: Instant,
+    shared_ap: bool,
+    /// per-character AP share, default all but Seymour (idx 7)
+    shared_ap_chars: [bool; 8],
+}
+
+impl Default for App {
+    fn default() -> Self {
+        let mut chars = [true; 8];
+        chars[7] = false;
+        Self {
+            game: None,
+            status: String::new(),
+            tab: Tab::Party,
+            last_attach: Instant::now() - Duration::from_secs(5),
+            shared_ap: false,
+            shared_ap_chars: chars,
+        }
+    }
+}
+
+fn scan_all(game: &engine::Game) -> String {
+    let mut out = String::new();
+    for p in patterns::PATTERNS.iter() {
+        match patterns::scan_offset(game, p) {
+            Some(v) => out.push_str(&format!("{} = 0x{v:08X}\n", p.name)),
+            None => out.push_str(&format!("{} = NOT FOUND\n", p.name)),
+        }
+    }
+    out
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // detach when the game exits; reattach automatically
+        if self.game.as_ref().is_some_and(|g| !g.is_alive()) {
+            self.game = None;
+            self.status = "game process exited — will reattach".into();
+        }
+        if self.game.is_none() && self.last_attach.elapsed() >= Duration::from_secs(1) {
+            self.last_attach = Instant::now();
+            match engine::Game::attach("FFX.exe") {
+                Ok(g) => {
+                    self.status = format!("attached: FFX.exe pid {} — {}", g.pid, g.path);
+                    self.game = Some(g);
+                }
+                Err(e) => self.status = e,
+            }
+        }
+
+        if self.shared_ap {
+            if let Some(g) = &self.game {
+                ffx::shared_ap_tick(g, &self.shared_ap_chars);
+            }
+        }
+
+        egui::TopBottomPanel::top("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                if let Some(g) = &self.game {
+                    ui.separator();
+                    ui.label("Gil:");
+                    let mut gil = ffx::read_gil(g).unwrap_or(0);
+                    if ui.add(egui::DragValue::new(&mut gil)).changed() {
+                        ffx::write_gil(g, gil);
+                    }
+                    ui.separator();
+                    if ui.button("Scan offsets (dev)").clicked() {
+                        let out = scan_all(g);
+                        self.status = out;
+                    }
+                }
+            });
+        });
+
+        egui::TopBottomPanel::bottom("tabs").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Party, "Party");
+                ui.selectable_value(&mut self.tab, Tab::Items, "Items");
+                ui.selectable_value(&mut self.tab, Tab::Equipment, "Equipment");
+                ui.selectable_value(&mut self.tab, Tab::Arena, "Arena");
+                ui.selectable_value(&mut self.tab, Tab::Boosters, "Boosters");
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let Some(game) = &self.game else {
+                ui.centered_and_justified(|ui| {
+                    ui.heading("Waiting for FFX.exe…");
+                });
+                return;
+            };
+            match self.tab {
+                Tab::Party => self.party_panel(ui, game),
+                Tab::Items => self.items_panel(ui, game),
+                Tab::Equipment => self.equipment_panel(ui, game),
+                Tab::Arena => self.arena_panel(ui, game),
+                Tab::Boosters => Self::boosters_panel(
+                    &mut self.shared_ap,
+                    &mut self.shared_ap_chars,
+                    ui,
+                    game,
+                ),
+            }
+        });
+
+        ctx.request_repaint_after(if self.shared_ap {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(500)
+        });
+    }
+}
+
+impl App {
+    fn party_panel(&self, ui: &mut egui::Ui, game: &engine::Game) {
+        egui::Grid::new("party").striped(true).show(ui, |ui| {
+            ui.label("Char");
+            ui.label("HP");
+            ui.label("MP");
+            ui.label("Max HP");
+            ui.label("Max MP");
+            ui.label("Base HP");
+            ui.label("Base MP");
+            ui.label("AP");
+            for h in ["str", "def", "mag", "mdf", "agi", "luk", "eva", "acc"] {
+                ui.label(h);
+            }
+            ui.end_row();
+            for idx in 0..ffx::PARTY_COUNT {
+                let Some(m) = ffx::read_party(game, idx) else {
+                    ui.label("read failed");
+                    ui.end_row();
+                    continue;
+                };
+                ui.label(ffx::CHAR_NAMES[idx]);
+                let (mut hp, mut mp, mut hp_max, mut mp_max) =
+                    (m.cur_hp, m.cur_mp, m.hp_max, m.mp_max);
+                if ui.add(egui::DragValue::new(&mut hp)).changed()
+                    || ui.add(egui::DragValue::new(&mut mp)).changed()
+                    || ui.add(egui::DragValue::new(&mut hp_max)).changed()
+                    || ui.add(egui::DragValue::new(&mut mp_max)).changed()
+                {
+                    ffx::write_hp_mp(game, idx, hp, mp, hp_max, mp_max);
+                }
+                ui.label(format!("{}", m.base_hp));
+                ui.label(format!("{}", m.base_mp));
+                ui.label(format!("{}", m.ap_total));
+                for s in m.stats {
+                    ui.label(s.to_string());
+                }
+                ui.end_row();
+            }
+        });
+    }
+
+    fn items_panel(&self, ui: &mut egui::Ui, game: &engine::Game) {
+        let Some(items) = ffx::read_items(game) else {
+            ui.label("read failed");
+            return;
+        };
+        let ids: Vec<u16> = std::iter::once(0x00FFu16).chain(0x2000..=0x206F).collect();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("items").striped(true).show(ui, |ui| {
+                ui.label("Slot");
+                ui.label("Item");
+                ui.label("Count");
+                ui.end_row();
+                for (slot, &(id, count)) in items.iter().enumerate() {
+                    ui.label(format!("{slot:03}"));
+                    let mut sel = ids.iter().position(|&i| i == id).unwrap_or(0);
+                    let mut changed = false;
+                    egui::ComboBox::from_id_salt(("item", slot))
+                        .selected_text(ffx::item_name(ids[sel]))
+                        .width(160.0)
+                        .show_ui(ui, |ui| {
+                            for (i, &iid) in ids.iter().enumerate() {
+                                if ui.selectable_value(&mut sel, i, ffx::item_name(iid)).changed() {
+                                    changed = true;
+                                }
+                            }
+                        });
+                    if changed {
+                        ffx::write_item(game, slot, ids[sel], count);
+                    }
+                    let mut c = count;
+                    if ui.add(egui::DragValue::new(&mut c).range(0..=99)).changed() {
+                        ffx::write_item(game, slot, id, c);
+                    }
+                    ui.end_row();
+                }
+            });
+            self.key_items_section(ui, game);
+            self.albhed_section(ui, game);
+        });
+    }
+
+    fn key_items_section(&self, ui: &mut egui::Ui, game: &engine::Game) {
+        let Some(v) = ffx::read_key_items(game) else { return };
+        egui::CollapsingHeader::new("Key Items")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new("keyitems").striped(true).show(ui, |ui| {
+                    for (col, &(bit, name)) in ffx::KEY_ITEMS.iter().enumerate() {
+                        let mut checked = v & (1u64 << bit) != 0;
+                        if ui.checkbox(&mut checked, name).changed() {
+                            ffx::write_key_item_bit(game, bit, checked);
+                        }
+                        if (col + 1) % 4 == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+    }
+
+    fn albhed_section(&self, ui: &mut egui::Ui, game: &engine::Game) {
+        let Some(v) = ffx::read_albhed(game) else { return };
+        egui::CollapsingHeader::new("Al Bhed Primers")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new("albhed").striped(true).show(ui, |ui| {
+                    // KEY_ITEMS bits 4..=29 are the 26 primers, in order
+                    let primers: Vec<&(u8, &str)> = ffx::KEY_ITEMS
+                        .iter()
+                        .filter(|(b, _)| (4..=29).contains(b))
+                        .collect();
+                    for (i, &&(_, name)) in primers.iter().enumerate() {
+                        let mut checked = v & (1u32 << (4 + i)) != 0;
+                        if ui.checkbox(&mut checked, name).changed() {
+                            ffx::write_albhed_bit(game, i, checked);
+                        }
+                        if (i + 1) % 6 == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+    }
+
+    fn arena_panel(&self, ui: &mut egui::Ui, game: &engine::Game) {
+        let Some(counts) = ffx::read_capture_counts(game) else {
+            ui.label("read failed");
+            return;
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (area, idxs) in ffx::MONSTER_AREAS.iter() {
+                egui::CollapsingHeader::new(*area).default_open(true).show(ui, |ui| {
+                    egui::Grid::new(("arena", *area)).striped(true).show(ui, |ui| {
+                        for &idx in idxs.iter() {
+                            ui.label(ffx::MONSTER_NAMES[idx]);
+                            let mut c = counts[idx];
+                            if ui.add(egui::DragValue::new(&mut c).range(0..=10)).changed() {
+                                ffx::write_capture_count(game, idx, c);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn boosters_panel(
+        shared_ap: &mut bool,
+        shared_ap_chars: &mut [bool; 8],
+        ui: &mut egui::Ui,
+        game: &engine::Game,
+    ) {
+        ui.horizontal(|ui| {
+            if ui.button("Give All Items").clicked() {
+                ffx::give_all_items(game);
+            }
+            if ui.button("Max All Stats").clicked() {
+                ffx::max_all_stats(game);
+            }
+            if ui.button("Max Sphere Levels").clicked() {
+                ffx::max_sphere_levels(game);
+            }
+            if ui.button("Learn All Abilities").clicked() {
+                ffx::learn_all_abilities(game);
+            }
+        });
+        ui.separator();
+        ui.checkbox(shared_ap, "Shared AP (keeps AP flags set for checked characters)");
+        if *shared_ap {
+            ui.horizontal(|ui| {
+                for (i, n) in ffx::CHAR_NAMES.iter().enumerate() {
+                    ui.checkbox(&mut shared_ap_chars[i], *n);
+                }
+            });
+        }
+    }
+
+    fn equipment_panel(&self, ui: &mut egui::Ui, game: &engine::Game) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("equip").striped(true).show(ui, |ui| {
+                ui.label("Idx");
+                ui.label("Name");
+                ui.label("Char");
+                ui.label("Equipped");
+                ui.label("Atk");
+                ui.label("Crit");
+                ui.label("Fml");
+                ui.label("Abilities");
+                ui.end_row();
+                for idx in 0..ffx::EQUIP_SLOTS {
+                    let Some(e) = ffx::read_equip(game, idx) else { continue };
+                    ui.label(format!("{idx:03}"));
+                    let name = ffx::equip_name(&e);
+                    if e.occupied != 0 && e.character < 7 {
+                        let mut sel = e.name as usize;
+                        let mut changed = false;
+                        egui::ComboBox::from_id_salt(("ename", idx))
+                            .selected_text(name)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for (i, n) in ffx::EQUIP_NAMES[e.character as usize].iter().enumerate() {
+                                    if ui.selectable_value(&mut sel, i, *n).changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if changed {
+                            ffx::write_equip_field(game, idx, 0x00, &(sel as u8));
+                        }
+                    } else {
+                        ui.label(name);
+                    }
+                    let mut c = e.character as usize;
+                    let mut cch = false;
+                    egui::ComboBox::from_id_salt(("echar", idx))
+                        .selected_text(
+                            if c < 8 { ffx::CHAR_NAMES[c] } else { "aeon" },
+                        )
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            for (i, n) in ffx::CHAR_NAMES.iter().enumerate() {
+                                if ui.selectable_value(&mut c, i, *n).changed() {
+                                    cch = true;
+                                }
+                            }
+                        });
+                    if cch {
+                        ffx::write_equip_field(game, idx, 0x04, &(c as u8));
+                    }
+                    let mut eb = e.equipped_by as usize;
+                    let mut ebch = false;
+                    egui::ComboBox::from_id_salt(("eby", idx))
+                        .selected_text(if e.equipped_by == 0xFFFF {
+                            "none"
+                        } else if eb < 8 {
+                            ffx::CHAR_NAMES[eb]
+                        } else {
+                            "???"
+                        })
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            let mut none = eb == 0xFFFF;
+                            if ui.selectable_value(&mut none, true, "none").changed() {
+                                eb = 0xFFFF;
+                                ebch = true;
+                            }
+                            for (i, n) in ffx::CHAR_NAMES.iter().enumerate() {
+                                if ui.selectable_value(&mut eb, i, *n).changed() {
+                                    ebch = true;
+                                }
+                            }
+                        });
+                    if ebch {
+                        ffx::write_equip_field(game, idx, 0x06, &(eb as u16));
+                    }
+                    ui.label(format!("{}", e.atk));
+                    ui.label(format!("{}", e.crit));
+                    ui.label(format!("{}", e.dmg_formula));
+                    ui.label(
+                        e.abilities
+                            .iter()
+                            .take(e.ability_count as usize)
+                            .map(|a| format!("{a:04X}"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                    ui.end_row();
+                }
+            });
+        });
+    }
+}

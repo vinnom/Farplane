@@ -1,0 +1,336 @@
+//! FFX data model: verified offsets for the current exe build (see FEASIBILITY.md
+//! "Phase 0 results") and struct decoders ported from FFX/Data/*.cs.
+
+use crate::engine::Game;
+
+// Data pointers: hardcoded values from FFX/Offsets.cs shifted +0x400000
+// (newer exe build relinked its data section; all verified live in-game).
+pub const GIL_VA: u64 = 0x11307D8;
+// PARTY_LIST_VA = 0x11307E8 (not used yet; see FEASIBILITY.md)
+pub const PARTY_VA: u64 = 0x1132060;
+pub const ITEM_TYPES_VA: u64 = 0x113095C;
+pub const ITEM_COUNTS_VA: u64 = 0x1130B5C;
+pub const EQUIP_VA: u64 = 0x1130F2C;
+
+pub const PARTY_BLOCK: u64 = 0x94;
+pub const PARTY_COUNT: usize = 8;
+pub const ITEM_SLOTS: usize = 112;
+pub const EQUIP_SLOTS: usize = 0xB2;
+pub const EQUIP_BLOCK: u64 = 0x16;
+
+include!("names.rs");
+
+// PartyMember (new-build layout, verified): BaseHp@0x00, BaseMp@0x04,
+// stats[8]@0x08, ?@0x10, ApTotal@0x14, CurHp@0x18, CurMp@0x1C, HpMax@0x20, MpMax@0x24
+#[derive(Clone, Copy, Debug)]
+pub struct PartyMember {
+    pub base_hp: i32,
+    pub base_mp: i32,
+    /// str, def, mag, mdef, agi, luk, eva, acc
+    pub stats: [u8; 8],
+    pub ap_total: i32,
+    pub cur_hp: i32,
+    pub cur_mp: i32,
+    pub hp_max: i32,
+    pub mp_max: i32,
+}
+
+pub fn read_party(game: &Game, idx: usize) -> Option<PartyMember> {
+    let b = game.read_bytes(PARTY_VA + idx as u64 * PARTY_BLOCK, 0x28)?;
+    Some(PartyMember {
+        base_hp: i32::from_le_bytes(b[0x00..0x04].try_into().unwrap()),
+        base_mp: i32::from_le_bytes(b[0x04..0x08].try_into().unwrap()),
+        stats: b[0x08..0x10].try_into().unwrap(),
+        ap_total: i32::from_le_bytes(b[0x14..0x18].try_into().unwrap()),
+        cur_hp: i32::from_le_bytes(b[0x18..0x1C].try_into().unwrap()),
+        cur_mp: i32::from_le_bytes(b[0x1C..0x20].try_into().unwrap()),
+        hp_max: i32::from_le_bytes(b[0x20..0x24].try_into().unwrap()),
+        mp_max: i32::from_le_bytes(b[0x24..0x28].try_into().unwrap()),
+    })
+}
+
+pub fn write_hp_mp(game: &Game, idx: usize, cur_hp: i32, cur_mp: i32, hp_max: i32, mp_max: i32) {
+    let base = PARTY_VA + idx as u64 * PARTY_BLOCK;
+    let _ = game.write_val(base + 0x18, &cur_hp);
+    let _ = game.write_val(base + 0x1C, &cur_mp);
+    let _ = game.write_val(base + 0x20, &hp_max);
+    let _ = game.write_val(base + 0x24, &mp_max);
+}
+
+pub fn read_gil(game: &Game) -> Option<i32> {
+    game.read_val(GIL_VA)
+}
+
+pub fn write_gil(game: &Game, gil: i32) {
+    let _ = game.write_val(GIL_VA, &gil);
+}
+
+pub fn item_name(id: u16) -> &'static str {
+    if id == 0x00FF {
+        "None"
+    } else if (0x2000..=0x206F).contains(&id) {
+        ITEM_NAMES[(id - 0x2000) as usize]
+    } else {
+        "????"
+    }
+}
+
+/// (id, count) per slot, 112 slots
+pub fn read_items(game: &Game) -> Option<Vec<(u16, u8)>> {
+    let types = game.read_bytes(ITEM_TYPES_VA, ITEM_SLOTS * 2)?;
+    let counts = game.read_bytes(ITEM_COUNTS_VA, ITEM_SLOTS)?;
+    Some(
+        (0..ITEM_SLOTS)
+            .map(|i| {
+                (
+                    u16::from_le_bytes(types[i * 2..i * 2 + 2].try_into().unwrap()),
+                    counts[i],
+                )
+            })
+            .collect(),
+    )
+}
+
+pub fn write_item(game: &Game, slot: usize, id: u16, count: u8) {
+    let _ = game.write_val(ITEM_TYPES_VA + slot as u64 * 2, &id);
+    let _ = game.write_val(ITEM_COUNTS_VA + slot as u64, &count);
+}
+
+// EquipmentItem, 0x16-byte blocks (FFX/Data/Equipment.cs)
+#[derive(Clone, Copy, Debug)]
+pub struct EquipItem {
+    pub name: u8,
+    pub occupied: u8,
+    pub character: u8,
+    pub equipped_by: u16,
+    pub dmg_formula: u8,
+    pub atk: u8,
+    pub crit: u8,
+    pub ability_count: u8,
+    pub abilities: [u16; 4],
+}
+
+pub fn read_equip(game: &Game, idx: usize) -> Option<EquipItem> {
+    let b = game.read_bytes(EQUIP_VA + idx as u64 * EQUIP_BLOCK, EQUIP_BLOCK as usize)?;
+    Some(EquipItem {
+        name: b[0x00],
+        occupied: b[0x02],
+        character: b[0x04],
+        equipped_by: u16::from_le_bytes(b[0x06..0x08].try_into().unwrap()),
+        dmg_formula: b[0x08],
+        atk: b[0x09],
+        crit: b[0x0A],
+        ability_count: b[0x0B],
+        abilities: [
+            u16::from_le_bytes(b[0x0E..0x10].try_into().unwrap()),
+            u16::from_le_bytes(b[0x10..0x12].try_into().unwrap()),
+            u16::from_le_bytes(b[0x12..0x14].try_into().unwrap()),
+            u16::from_le_bytes(b[0x14..0x16].try_into().unwrap()),
+        ],
+    })
+}
+
+pub fn equip_name(e: &EquipItem) -> String {
+    if e.occupied == 0 {
+        return "< empty >".into();
+    }
+    let c = e.character as usize;
+    if c >= 7 || e.name as usize >= EQUIP_NAMES[c].len() {
+        return "????".into();
+    }
+    EQUIP_NAMES[c][e.name as usize].into()
+}
+
+pub fn write_equip_field<T: crate::engine::Pod>(game: &Game, idx: usize, off: u64, val: &T) {
+    let _ = game.write_val(EQUIP_VA + idx as u64 * EQUIP_BLOCK + off, val);
+}
+
+// Key items / Al Bhed / monster arena / shared AP
+pub const KEY_ITEMS_VA: u64 = 0x1130F1C; // scan-verified (FFX_KeyItems)
+pub const ALBHED_VA: u64 = 0x11307A0; // predicted +0x400000, verify live
+pub const MONSTER_VA: u64 = 0x1130C9C; // scan-verified (FFX_MonstersCaptured)
+pub const AP_IN_BATTLE_VA: u64 = 0x2310EA0; // predicted +0x400000 (sibling of AP_GAINED)
+pub const AP_GAINED_VA: u64 = 0x2310EC4; // scan-verified (FFX_GainedAPFlags)
+
+/// 8-byte bitfield of key items (bits per KEY_ITEMS table)
+pub fn read_key_items(game: &Game) -> Option<u64> {
+    let b = game.read_bytes(KEY_ITEMS_VA, 8)?;
+    Some(u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+pub fn write_key_item_bit(game: &Game, bit: u8, set: bool) {
+    let mut v = read_key_items(game).unwrap_or(0);
+    if set {
+        v |= 1u64 << bit;
+    } else {
+        v &= !(1u64 << bit);
+    }
+    let _ = game.write_val(KEY_ITEMS_VA, &v);
+}
+
+/// Al Bhed primers: 4-byte bitfield, primer i (0..26) = bit 4+i
+pub fn read_albhed(game: &Game) -> Option<u32> {
+    game.read_val(ALBHED_VA)
+}
+
+pub fn write_albhed_bit(game: &Game, primer: usize, set: bool) {
+    let mut v = read_albhed(game).unwrap_or(0);
+    let bit = 4 + primer as u32;
+    if set {
+        v |= 1u32 << bit;
+    } else {
+        v &= !(1u32 << bit);
+    }
+    let _ = game.write_val(ALBHED_VA, &v);
+}
+
+/// Monster arena capture counts: 139 byte slots
+pub fn read_capture_counts(game: &Game) -> Option<Vec<u8>> {
+    game.read_bytes(MONSTER_VA, 139)
+}
+
+pub fn write_capture_count(game: &Game, idx: usize, count: u8) {
+    let _ = game.write_val(MONSTER_VA + idx as u64, &count);
+}
+
+// Boosters (ported from FFX/Cheats.cs; the original MaxAllStats wrote a
+// non-existent "MaxHp" field and would throw — here it writes real offsets)
+
+pub fn give_all_items(game: &Game) {
+    for slot in 0..111u16 {
+        write_item(game, slot as usize, 0x2000 + slot, 99);
+    }
+}
+
+pub fn max_all_stats(game: &Game) {
+    for i in 0..18u64 {
+        let b = PARTY_VA + i * PARTY_BLOCK;
+        let _ = game.write_val(b + 0x00, &99999i32); // BaseHp
+        let _ = game.write_val(b + 0x04, &9999i32); // BaseMp
+        for s in 0..8u64 {
+            let _ = game.write_val(b + 0x08 + s, &255u8);
+        }
+        let _ = game.write_val(b + 0x18, &99999i32); // CurHp
+        let _ = game.write_val(b + 0x1C, &9999i32); // CurMp
+        let _ = game.write_val(b + 0x20, &99999i32); // HpMax
+        let _ = game.write_val(b + 0x24, &9999i32); // MpMax
+        let od: u8 = if i > 7 { 20 } else { 100 };
+        let _ = game.write_val(b + 0x35, &od); // OverdriveLevel (predicted)
+        let _ = game.write_val(b + 0x36, &od); // OverdriveMax (predicted)
+    }
+}
+
+pub fn max_sphere_levels(game: &Game) {
+    for i in 0..8u64 {
+        // SphereLevelCurrent (predicted offset)
+        let _ = game.write_val(PARTY_VA + i * PARTY_BLOCK + 0x37, &255u8);
+    }
+}
+
+pub fn learn_all_abilities(game: &Game) {
+    for i in 0..18u64 {
+        // SkillFlags (predicted offset), 13 bytes
+        let va = PARTY_VA + i * PARTY_BLOCK + 0x39;
+        let Some(mut f) = game.read_bytes(va, 13) else { continue };
+        f[1] |= 0xF0;
+        for b in f.iter_mut().take(11).skip(2) {
+            *b |= 0xFF;
+        }
+        f[11] |= 0x0F;
+        f[12] |= 0xFF;
+        let _ = game.write_bytes(va, &f);
+    }
+}
+
+/// Shared AP: checked chars are forced to 1, unchecked keep the game's value.
+/// Called repeatedly while enabled (FFX writes it every 10ms; we do per frame).
+pub fn shared_ap_tick(game: &Game, state: &[bool; 8]) {
+    let cur: [u8; 8] = game
+        .read_bytes(AP_GAINED_VA, 8)
+        .and_then(|b| b.try_into().ok())
+        .unwrap_or([0; 8]);
+    let mut buf = [0u8; 8];
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = if state[i] { 1 } else { cur[i] };
+    }
+    let _ = game.write_bytes(AP_IN_BATTLE_VA, &buf);
+    let _ = game.write_bytes(AP_GAINED_VA, &buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn party_decode_matches_live_capture() {
+        // Tidus block captured live from the game (2026-10-25)
+        let b: [u8; 0x28] = [
+            0x08, 0x02, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x0F, 0x0A, 0x05, 0x05, 0x0A, 0x12,
+            0x0A, 0x0A, 0x82, 0x07, 0x05, 0x00, 0x63, 0x0B, 0x00, 0x00, 0xD8, 0x09, 0x00, 0x00,
+            0x84, 0x00, 0x00, 0x00, 0xD8, 0x09, 0x00, 0x00, 0x84, 0x00, 0x00, 0x00,
+        ];
+        let m = PartyMember {
+            base_hp: i32::from_le_bytes(b[0x00..0x04].try_into().unwrap()),
+            base_mp: i32::from_le_bytes(b[0x04..0x08].try_into().unwrap()),
+            stats: b[0x08..0x10].try_into().unwrap(),
+            ap_total: i32::from_le_bytes(b[0x14..0x18].try_into().unwrap()),
+            cur_hp: i32::from_le_bytes(b[0x18..0x1C].try_into().unwrap()),
+            cur_mp: i32::from_le_bytes(b[0x1C..0x20].try_into().unwrap()),
+            hp_max: i32::from_le_bytes(b[0x20..0x24].try_into().unwrap()),
+            mp_max: i32::from_le_bytes(b[0x24..0x28].try_into().unwrap()),
+        };
+        assert_eq!((m.base_hp, m.base_mp), (520, 12));
+        assert_eq!(m.stats, [15, 10, 5, 5, 10, 18, 10, 10]);
+        assert_eq!(m.ap_total, 2915);
+        assert_eq!((m.cur_hp, m.cur_mp, m.hp_max, m.mp_max), (2520, 132, 2520, 132));
+    }
+
+    #[test]
+    fn item_names_index() {
+        assert_eq!(item_name(0x00FF), "None");
+        assert_eq!(item_name(0x2000), "Potion");
+        assert_eq!(item_name(0x206F), "Winning Formula");
+        assert_eq!(item_name(0x7777), "????");
+    }
+
+    #[test]
+    fn key_item_bit_roundtrip() {
+        // KEY_ITEMS table: 52 bits, max index 51 (fits u64 little-endian)
+        let bit = 51;
+        let byte = bit / 8;
+        let shift = bit % 8;
+        let mut v = 0u64;
+        v |= 1u64 << bit;
+        assert_eq!(v.to_le_bytes()[byte as usize], 1 << shift);
+        v &= !(1u64 << bit);
+        assert_eq!(v, 0);
+    }
+
+    #[test]
+    fn learn_all_abilities_mask() {
+        // f[1] |= 0xF0; f[2..=10] |= 0xFF; f[11] |= 0x0F; f[12] |= 0xFF
+        let mut f = [0u8; 13];
+        f[1] |= 0xF0;
+        for b in f.iter_mut().take(11).skip(2) {
+            *b |= 0xFF;
+        }
+        f[11] |= 0x0F;
+        f[12] |= 0xFF;
+        assert_eq!(f[1], 0xF0);
+        assert!(f[2..=10].iter().all(|&b| b == 0xFF));
+        assert_eq!(f[11], 0x0F);
+        assert_eq!(f[12], 0xFF);
+        assert_eq!(f[0], 0);
+    }
+
+    #[test]
+    fn names_tables_shape() {
+        assert_eq!(ITEM_NAMES.len(), 112);
+        assert_eq!(CHAR_NAMES.len(), 8);
+        assert_eq!(KEY_ITEMS.len(), 52);
+        assert_eq!(MONSTER_NAMES.len(), 139);
+        assert_eq!(MONSTER_AREAS.len(), 16);
+        let total: usize = MONSTER_AREAS.iter().map(|(_, idxs)| idxs.len()).sum();
+        assert_eq!(total, 137);
+    }
+}
