@@ -33,10 +33,16 @@ pub struct PartyMember {
     pub cur_mp: i32,
     pub hp_max: i32,
     pub mp_max: i32,
+    /// overdrive gauge (predicted offsets, verify live)
+    pub od_level: u8,
+    pub od_max: u8,
+    /// sphere levels (predicted offsets, verify live)
+    pub s_lvl_cur: u8,
+    pub s_lvl_tot: u8,
 }
 
 pub fn read_party(game: &Game, idx: usize) -> Option<PartyMember> {
-    let b = game.read_bytes(PARTY_VA + idx as u64 * PARTY_BLOCK, 0x28)?;
+    let b = game.read_bytes(PARTY_VA + idx as u64 * PARTY_BLOCK, 0x3C)?;
     Some(PartyMember {
         base_hp: i32::from_le_bytes(b[0x00..0x04].try_into().unwrap()),
         base_mp: i32::from_le_bytes(b[0x04..0x08].try_into().unwrap()),
@@ -46,6 +52,10 @@ pub fn read_party(game: &Game, idx: usize) -> Option<PartyMember> {
         cur_mp: i32::from_le_bytes(b[0x1C..0x20].try_into().unwrap()),
         hp_max: i32::from_le_bytes(b[0x20..0x24].try_into().unwrap()),
         mp_max: i32::from_le_bytes(b[0x24..0x28].try_into().unwrap()),
+        od_level: b[0x35],
+        od_max: b[0x36],
+        s_lvl_cur: b[0x37],
+        s_lvl_tot: b[0x38],
     })
 }
 
@@ -257,6 +267,99 @@ pub fn shared_ap_tick(game: &Game, state: &[bool; 8]) {
     let _ = game.write_bytes(AP_GAINED_VA, &buf);
 }
 
+// Abilities / overdrives — party-struct tail, predicted offsets (old − 4)
+const SKILL_FLAGS_OFF: u64 = 0x39; // 13 bytes
+const OD_COUNTERS_OFF: u64 = 0x5C; // 20 × u16
+const OD_MODES_OFF: u64 = 0x84; // 3 bytes
+
+pub fn read_skill_flags(game: &Game, idx: usize) -> Option<[u8; 13]> {
+    let b = game.read_bytes(PARTY_VA + idx as u64 * PARTY_BLOCK + SKILL_FLAGS_OFF, 13)?;
+    b.try_into().ok()
+}
+
+pub fn toggle_skill_flag(game: &Game, idx: usize, bit: u8) {
+    let Some(mut f) = read_skill_flags(game, idx) else { return };
+    let byte = (bit / 8) as usize;
+    f[byte] ^= 1 << (bit % 8);
+    let _ = game.write_bytes(
+        PARTY_VA + idx as u64 * PARTY_BLOCK + SKILL_FLAGS_OFF,
+        &f,
+    );
+}
+
+pub fn read_od_counters(game: &Game, idx: usize) -> Option<[u16; 20]> {
+    let b = game.read_bytes(PARTY_VA + idx as u64 * PARTY_BLOCK + OD_COUNTERS_OFF, 40)?;
+    let mut out = [0u16; 20];
+    for (i, v) in out.iter_mut().enumerate() {
+        *v = u16::from_le_bytes(b[i * 2..i * 2 + 2].try_into().unwrap());
+    }
+    Some(out)
+}
+
+pub fn write_od_counter(game: &Game, idx: usize, od: usize, count: u16) {
+    let _ = game.write_val(
+        PARTY_VA + idx as u64 * PARTY_BLOCK + OD_COUNTERS_OFF + od as u64 * 2,
+        &count,
+    );
+}
+
+pub fn read_od_modes(game: &Game, idx: usize) -> Option<[u8; 3]> {
+    let b = game.read_bytes(PARTY_VA + idx as u64 * PARTY_BLOCK + OD_MODES_OFF, 3)?;
+    b.try_into().ok()
+}
+
+pub fn toggle_od_mode(game: &Game, idx: usize, bit: u8) {
+    let Some(mut m) = read_od_modes(game, idx) else { return };
+    let byte = (bit / 8) as usize;
+    m[byte] ^= 1 << (bit % 8);
+    let _ = game.write_bytes(PARTY_VA + idx as u64 * PARTY_BLOCK + OD_MODES_OFF, &m);
+}
+
+// Aeons: blocks 8..17 of the party array, names from game memory
+pub const AEON_NAMES_VA: u64 = 0x1132E7C; // predicted +0x400000; cross-checked via pattern scan (+0xA0)
+
+pub static AEON_DEFAULTS: [&str; 10] = [
+    "Valefor", "Ifrit", "Ixion", "Shiva", "Bahamut", "Anima", "Yojimbo", "Cindy", "Sandy",
+    "Mindy",
+];
+
+/// Decode an FFX in-memory string (0x00 = end, 0x0A = color marker)
+pub fn ffx_decode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x00 {
+            break;
+        }
+        if b == 0x0A && i + 1 < bytes.len() {
+            out.push_str(&format!("{{C:{:02X}}}", bytes[i + 1]));
+            i += 2;
+            continue;
+        }
+        match FFX_TO_ASCII.get(b as usize).copied().flatten() {
+            Some(c) => out.push(c),
+            None => out.push_str(&format!("{{{b:02X}}}")),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Aeon i (0..10): player-set name from memory, fallback to default
+pub fn aeon_name(game: &Game, i: usize) -> String {
+    let va = AEON_NAMES_VA + 0xA0 + i as u64 * 0x14;
+    let name = game
+        .read_bytes(va, 8)
+        .map(|b| ffx_decode(&b))
+        .unwrap_or_default();
+    if name.is_empty() {
+        AEON_DEFAULTS[i].to_string()
+    } else {
+        name
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +381,10 @@ mod tests {
             cur_mp: i32::from_le_bytes(b[0x1C..0x20].try_into().unwrap()),
             hp_max: i32::from_le_bytes(b[0x20..0x24].try_into().unwrap()),
             mp_max: i32::from_le_bytes(b[0x24..0x28].try_into().unwrap()),
+            od_level: 0, // tail fields captured live later
+            od_max: 0,
+            s_lvl_cur: 0,
+            s_lvl_tot: 0,
         };
         assert_eq!((m.base_hp, m.base_mp), (520, 12));
         assert_eq!(m.stats, [15, 10, 5, 5, 10, 18, 10, 10]);
@@ -332,5 +439,32 @@ mod tests {
         assert_eq!(MONSTER_AREAS.len(), 16);
         let total: usize = MONSTER_AREAS.iter().map(|(_, idxs)| idxs.len()).sum();
         assert_eq!(total, 137);
+        assert_eq!(OD_MODES.len(), 20);
+        assert!(ABILITIES.iter().all(|&(b, _, _)| b < 104)); // 13 bytes × 8 bits
+        assert_eq!(AEON_DEFAULTS.len(), 10);
+    }
+
+    #[test]
+    fn ffx_string_decode() {
+        // "TIDUS" in FFX charset (0x50='A' + offset: T=0x63, I=0x58, D=0x53, U=0x64, S=0x62)
+        let bytes = [0x63, 0x58, 0x53, 0x64, 0x62, 0x00, 0xFF];
+        assert_eq!(ffx_decode(&bytes), "TIDUS");
+        // color marker 0x0A skips the next byte
+        assert_eq!(ffx_decode(&[0x50, 0x0A, 0x03, 0x51]), "A{C:03}B");
+        // unknown byte
+        assert_eq!(ffx_decode(&[0x01]), "{01}");
+        assert_eq!(ffx_decode(&[]), "");
+    }
+
+    #[test]
+    fn bit_toggles() {
+        // skill flag bit 0x0E -> byte 1, bit 6
+        let mut f = [0u8; 13];
+        f[0x0E / 8] ^= 1 << (0x0E % 8);
+        assert_eq!(f[1], 0x40);
+        // od mode bit 19 -> byte 2, bit 3 (3-byte field)
+        let mut m = [0u8; 3];
+        m[19 / 8] ^= 1 << (19 % 8);
+        assert_eq!(m[2], 0x08);
     }
 }

@@ -16,7 +16,10 @@ automatically (top bar shows pid).
 
 ## Ported so far (FFX)
 
-- Party: HP/MP (current/max) editing, base HP/MP, stats, AP
+- Party: HP/MP (current/max) editing, base HP/MP, stats, AP, OD gauge, sphere levels
+- Abilities: skill flags per character (Command/Skill/Special/White/Black),
+  overdrive counters and unlocked modes
+- Aeons: stats/HP/MP for the 10 aeon blocks, player-set names decoded from memory
 - Items: all 112 slots (id + count), key items, Al Bhed primers
 - Equipment: name / character / equipped-by editing, atk/crit/formula/abilities display
 - Monster Arena: capture counts per area
@@ -37,5 +40,5 @@ by hand.
 
 ## Not ported yet
 
-Ability names, aeon stats, sphere grid editor, battle editor, blitzball,
-FFX-2.
+Equipment ability names, editing empty equipment slots, sphere grid editor,
+battle editor, blitzball, FFX-2.

@@ -22,6 +22,8 @@ enum Tab {
     Party,
     Items,
     Equipment,
+    Abilities,
+    Aeons,
     Arena,
     Boosters,
 }
@@ -34,6 +36,8 @@ struct App {
     shared_ap: bool,
     /// per-character AP share, default all but Seymour (idx 7)
     shared_ap_chars: [bool; 8],
+    /// abilities panel: selected character
+    ab_char: usize,
 }
 
 impl Default for App {
@@ -47,6 +51,7 @@ impl Default for App {
             last_attach: Instant::now() - Duration::from_secs(5),
             shared_ap: false,
             shared_ap_chars: chars,
+            ab_char: 0,
         }
     }
 }
@@ -110,6 +115,8 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Party, "Party");
                 ui.selectable_value(&mut self.tab, Tab::Items, "Items");
                 ui.selectable_value(&mut self.tab, Tab::Equipment, "Equipment");
+                ui.selectable_value(&mut self.tab, Tab::Abilities, "Abilities");
+                ui.selectable_value(&mut self.tab, Tab::Aeons, "Aeons");
                 ui.selectable_value(&mut self.tab, Tab::Arena, "Arena");
                 ui.selectable_value(&mut self.tab, Tab::Boosters, "Boosters");
             });
@@ -126,6 +133,8 @@ impl eframe::App for App {
                 Tab::Party => self.party_panel(ui, game),
                 Tab::Items => self.items_panel(ui, game),
                 Tab::Equipment => self.equipment_panel(ui, game),
+                Tab::Abilities => Self::abilities_panel(&mut self.ab_char, ui, game),
+                Tab::Aeons => self.aeons_panel(ui, game),
                 Tab::Arena => self.arena_panel(ui, game),
                 Tab::Boosters => Self::boosters_panel(
                     &mut self.shared_ap,
@@ -155,6 +164,8 @@ impl App {
             ui.label("Base HP");
             ui.label("Base MP");
             ui.label("AP");
+            ui.label("OD");
+            ui.label("S.Lvl");
             for h in ["str", "def", "mag", "mdf", "agi", "luk", "eva", "acc"] {
                 ui.label(h);
             }
@@ -178,6 +189,8 @@ impl App {
                 ui.label(format!("{}", m.base_hp));
                 ui.label(format!("{}", m.base_mp));
                 ui.label(format!("{}", m.ap_total));
+                ui.label(format!("{}/{}", m.od_level, m.od_max));
+                ui.label(format!("{}/{}", m.s_lvl_cur, m.s_lvl_tot));
                 for s in m.stats {
                     ui.label(s.to_string());
                 }
@@ -289,6 +302,94 @@ impl App {
                         }
                     });
                 });
+            }
+        });
+    }
+
+    fn abilities_panel(ab_char: &mut usize, ui: &mut egui::Ui, game: &engine::Game) {
+        egui::ComboBox::from_id_salt("abchar")
+            .selected_text(ffx::CHAR_NAMES[*ab_char])
+            .show_ui(ui, |ui| {
+                for (i, n) in ffx::CHAR_NAMES.iter().enumerate() {
+                    ui.selectable_value(ab_char, i, *n);
+                }
+            });
+        ui.separator();
+        let Some(flags) = ffx::read_skill_flags(game, *ab_char) else {
+            ui.label("read failed");
+            return;
+        };
+        for ty in ["Command", "Skill", "Special", "WhiteMagic", "BlackMagic"] {
+            egui::CollapsingHeader::new(ty)
+                .default_open(ty == "Command")
+                .show(ui, |ui| {
+                    egui::Grid::new(("abilities", ty)).striped(true).show(ui, |ui| {
+                        let mut col = 0;
+                        for &(bit, name, _) in
+                            ffx::ABILITIES.iter().filter(|&&(_, _, t)| t == ty)
+                        {
+                            let byte = (bit / 8) as usize;
+                            let mut checked = flags[byte] & (1 << (bit % 8)) != 0;
+                            if ui.checkbox(&mut checked, name).changed() {
+                                ffx::toggle_skill_flag(game, *ab_char, bit);
+                            }
+                            col += 1;
+                            if col % 2 == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                });
+        }
+        egui::CollapsingHeader::new("Overdrives").default_open(true).show(ui, |ui| {
+            let counters = ffx::read_od_counters(game, *ab_char).unwrap_or([0; 20]);
+            let modes = ffx::read_od_modes(game, *ab_char).unwrap_or([0; 3]);
+            egui::Grid::new("overdrives").striped(true).show(ui, |ui| {
+                for (i, n) in ffx::OD_MODES.iter().enumerate() {
+                    ui.label(*n);
+                    let mut c = counters[i];
+                    if ui.add(egui::DragValue::new(&mut c).range(0..=9999)).changed() {
+                        ffx::write_od_counter(game, *ab_char, i, c);
+                    }
+                    let mut on = modes[i / 8] & (1 << (i % 8)) != 0;
+                    if ui.checkbox(&mut on, "unlocked").changed() {
+                        ffx::toggle_od_mode(game, *ab_char, i as u8);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn aeons_panel(&self, ui: &mut egui::Ui, game: &engine::Game) {
+        egui::Grid::new("aeons").striped(true).show(ui, |ui| {
+            ui.label("Aeon");
+            ui.label("HP");
+            ui.label("MP");
+            ui.label("Base HP");
+            ui.label("Base MP");
+            ui.label("str def mag mdf agi luk eva acc");
+            ui.end_row();
+            for i in 0..10usize {
+                let Some(m) = ffx::read_party(game, 8 + i) else { continue };
+                ui.label(ffx::aeon_name(game, i));
+                let (mut hp, mut mp, mut hp_max, mut mp_max) =
+                    (m.cur_hp, m.cur_mp, m.hp_max, m.mp_max);
+                if ui.add(egui::DragValue::new(&mut hp)).changed()
+                    || ui.add(egui::DragValue::new(&mut mp)).changed()
+                    || ui.add(egui::DragValue::new(&mut hp_max)).changed()
+                    || ui.add(egui::DragValue::new(&mut mp_max)).changed()
+                {
+                    ffx::write_hp_mp(game, 8 + i, hp, mp, hp_max, mp_max);
+                }
+                ui.label(format!("{}", m.base_hp));
+                ui.label(format!("{}", m.base_mp));
+                ui.horizontal(|ui| {
+                    for s in m.stats {
+                        ui.label(s.to_string());
+                    }
+                });
+                ui.end_row();
             }
         });
     }
