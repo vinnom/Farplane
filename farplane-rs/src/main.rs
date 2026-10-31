@@ -24,6 +24,7 @@ enum Tab {
     Equipment,
     Abilities,
     Aeons,
+    SphereGrid,
     Arena,
     Boosters,
 }
@@ -38,6 +39,8 @@ struct App {
     shared_ap_chars: [bool; 8],
     /// abilities panel: selected character
     ab_char: usize,
+    /// equipment panel: selected slot
+    equip_sel: Option<usize>,
 }
 
 impl Default for App {
@@ -52,6 +55,7 @@ impl Default for App {
             shared_ap: false,
             shared_ap_chars: chars,
             ab_char: 0,
+            equip_sel: None,
         }
     }
 }
@@ -117,6 +121,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Equipment, "Equipment");
                 ui.selectable_value(&mut self.tab, Tab::Abilities, "Abilities");
                 ui.selectable_value(&mut self.tab, Tab::Aeons, "Aeons");
+                ui.selectable_value(&mut self.tab, Tab::SphereGrid, "Sphere Grid");
                 ui.selectable_value(&mut self.tab, Tab::Arena, "Arena");
                 ui.selectable_value(&mut self.tab, Tab::Boosters, "Boosters");
             });
@@ -132,9 +137,10 @@ impl eframe::App for App {
             match self.tab {
                 Tab::Party => self.party_panel(ui, game),
                 Tab::Items => self.items_panel(ui, game),
-                Tab::Equipment => self.equipment_panel(ui, game),
+                Tab::Equipment => Self::equipment_panel(&mut self.equip_sel, ui, game),
                 Tab::Abilities => Self::abilities_panel(&mut self.ab_char, ui, game),
                 Tab::Aeons => self.aeons_panel(ui, game),
+                Tab::SphereGrid => self.sphere_grid_panel(ui, game),
                 Tab::Arena => self.arena_panel(ui, game),
                 Tab::Boosters => Self::boosters_panel(
                     &mut self.shared_ap,
@@ -425,98 +431,280 @@ impl App {
         }
     }
 
-    fn equipment_panel(&self, ui: &mut egui::Ui, game: &engine::Game) {
+    fn equipment_panel(
+        equip_sel: &mut Option<usize>,
+        ui: &mut egui::Ui,
+        game: &engine::Game,
+    ) {
+        let items: Vec<Option<ffx::EquipItem>> =
+            (0..ffx::EQUIP_SLOTS).map(|i| ffx::read_equip(game, i)).collect();
+        let mut buckets: [Vec<usize>; 18] = std::array::from_fn(|_| Vec::new());
+        for (i, e) in items.iter().enumerate() {
+            if let Some(e) = e {
+                buckets[(e.character.min(17)) as usize].push(i);
+            }
+        }
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("equip").striped(true).show(ui, |ui| {
-                ui.label("Idx");
-                ui.label("Name");
-                ui.label("Char");
-                ui.label("Equipped");
-                ui.label("Atk");
-                ui.label("Crit");
-                ui.label("Fml");
-                ui.label("Abilities");
-                ui.end_row();
-                for idx in 0..ffx::EQUIP_SLOTS {
-                    let Some(e) = ffx::read_equip(game, idx) else { continue };
-                    ui.label(format!("{idx:03}"));
-                    let name = ffx::equip_name(&e);
-                    if e.occupied != 0 && e.character < 7 {
-                        let mut sel = e.name as usize;
-                        let mut changed = false;
-                        egui::ComboBox::from_id_salt(("ename", idx))
-                            .selected_text(name)
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                for (i, n) in ffx::EQUIP_NAMES[e.character as usize].iter().enumerate() {
-                                    if ui.selectable_value(&mut sel, i, *n).changed() {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        if changed {
-                            ffx::write_equip_field(game, idx, 0x00, &(sel as u8));
-                        }
-                    } else {
-                        ui.label(name);
-                    }
-                    let mut c = e.character as usize;
-                    let mut cch = false;
-                    egui::ComboBox::from_id_salt(("echar", idx))
-                        .selected_text(
-                            if c < 8 { ffx::CHAR_NAMES[c] } else { "aeon" },
-                        )
-                        .width(80.0)
-                        .show_ui(ui, |ui| {
-                            for (i, n) in ffx::CHAR_NAMES.iter().enumerate() {
-                                if ui.selectable_value(&mut c, i, *n).changed() {
-                                    cch = true;
-                                }
-                            }
-                        });
-                    if cch {
-                        ffx::write_equip_field(game, idx, 0x04, &(c as u8));
-                    }
-                    let mut eb = e.equipped_by as usize;
-                    let mut ebch = false;
-                    egui::ComboBox::from_id_salt(("eby", idx))
-                        .selected_text(if e.equipped_by == 0xFFFF {
-                            "none"
-                        } else if eb < 8 {
-                            ffx::CHAR_NAMES[eb]
-                        } else {
-                            "???"
-                        })
-                        .width(80.0)
-                        .show_ui(ui, |ui| {
-                            let mut none = eb == 0xFFFF;
-                            if ui.selectable_value(&mut none, true, "none").changed() {
-                                eb = 0xFFFF;
-                                ebch = true;
-                            }
-                            for (i, n) in ffx::CHAR_NAMES.iter().enumerate() {
-                                if ui.selectable_value(&mut eb, i, *n).changed() {
-                                    ebch = true;
-                                }
-                            }
-                        });
-                    if ebch {
-                        ffx::write_equip_field(game, idx, 0x06, &(eb as u16));
-                    }
-                    ui.label(format!("{}", e.atk));
-                    ui.label(format!("{}", e.crit));
-                    ui.label(format!("{}", e.dmg_formula));
-                    ui.label(
-                        e.abilities
-                            .iter()
-                            .take(e.ability_count as usize)
-                            .map(|a| format!("{a:04X}"))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    );
-                    ui.end_row();
+            // playable characters 0-6: editable
+            for c in 0..=6usize {
+                if buckets[c].is_empty() {
+                    continue;
                 }
-            });
+                egui::CollapsingHeader::new(ffx::CHAR_NAMES[c])
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        egui::Grid::new(("equip", c)).striped(true).show(ui, |ui| {
+                            equip_header(ui);
+                            for &idx in &buckets[c] {
+                                equip_row(ui, game, equip_sel, idx, items[idx].unwrap(), true);
+                            }
+                        });
+                    });
+            }
+            // Seymour (7) and aeons (8-17): display only, no name tables
+            if !buckets[7].is_empty() {
+                egui::CollapsingHeader::new("Seymour")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::Grid::new(("equip", 7)).striped(true).show(ui, |ui| {
+                            equip_header(ui);
+                            for &idx in &buckets[7] {
+                                equip_row(ui, game, equip_sel, idx, items[idx].unwrap(), false);
+                            }
+                        });
+                    });
+            }
+            let aeon_slots: Vec<usize> = (8..18).flat_map(|c| buckets[c].clone()).collect();
+            if !aeon_slots.is_empty() {
+                egui::CollapsingHeader::new("Aeons")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::Grid::new(("equip", 8)).striped(true).show(ui, |ui| {
+                            equip_header(ui);
+                            for &idx in &aeon_slots {
+                                equip_row(ui, game, equip_sel, idx, items[idx].unwrap(), false);
+                            }
+                        });
+                    });
+            }
+        });
+
+        // detail editor for the selected slot (playable characters only)
+        let Some(sel) = *equip_sel else {
+            ui.separator();
+            ui.label("Click a slot index to edit its abilities.");
+            return;
+        };
+        let Some(e) = ffx::read_equip(game, sel) else { return };
+        if e.occupied == 0 || e.character >= 7 {
+            return;
+        }
+        ui.separator();
+        ui.label(format!(
+            "Slot {sel} — {} ({})",
+            ffx::equip_name(&e),
+            ffx::CHAR_NAMES[(e.character as usize).min(7)]
+        ));
+        ui.horizontal(|ui| {
+            let mut atk = e.atk;
+            if ui.add(egui::DragValue::new(&mut atk).range(0..=255)).changed() {
+                ffx::write_equip_field(game, sel, 0x09, &atk);
+            }
+            ui.label("Atk");
+            let mut cnt = e.ability_count;
+            if ui.add(egui::DragValue::new(&mut cnt).range(0..=4)).changed() {
+                ffx::write_equip_field(game, sel, 0x0B, &cnt);
+            }
+            ui.label("Ability count");
+        });
+        for slot in 0..4 {
+            let cur = e.abilities[slot];
+            let mut sel_id = cur;
+            let mut changed = false;
+            egui::ComboBox::from_id_salt(("eab", sel, slot))
+                .selected_text(ffx::auto_ability_name(sel_id))
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_value(&mut sel_id, 0xFFFF, "— (none)").changed() {
+                        changed = true;
+                    }
+                    for i in 0..128u16 {
+                        if ffx::AUTO_ABILITIES[i as usize] == "????" {
+                            continue;
+                        }
+                        if ui
+                            .selectable_value(&mut sel_id, 0x8000 + i, ffx::AUTO_ABILITIES[i as usize])
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+            if changed {
+                ffx::write_equip_ability(game, sel, slot, sel_id);
+            }
+        }
+    }
+
+    fn sphere_grid_panel(&self, ui: &mut egui::Ui, game: &engine::Game) {
+        let cur = ffx::read_sg_cursor(game).unwrap_or(-1);
+        ui.label(format!("in-game cursor node: {cur}"));
+        if !(0..ffx::SG_NODE_COUNT as i32).contains(&cur) {
+            ui.label("Cursor out of range — open the sphere grid screen in-game?");
+            return;
+        }
+        let (nt, act) = ffx::read_sg_node(game, cur as usize).unwrap_or((0, 0));
+        ui.horizontal(|ui| {
+            let mut sel = (nt as usize).min(126);
+            let mut changed = false;
+            egui::ComboBox::from_id_salt("sgtype")
+                .selected_text(ffx::NODE_TYPES[sel])
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    for (i, n) in ffx::NODE_TYPES.iter().enumerate() {
+                        if ui.selectable_value(&mut sel, i, *n).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+            if changed {
+                ffx::write_sg_node_type(game, cur as usize, sel as u16);
+            }
+            ui.label(format!("Node type: 0x{nt:02X}"));
+        });
+        ui.horizontal(|ui| {
+            let mut a = act;
+            if ui.add(egui::DragValue::new(&mut a).range(0..=255)).changed() {
+                ffx::write_sg_activation(game, cur as usize, a);
+            }
+            ui.label("Activated by (255 = none)");
         });
     }
+}
+
+fn equip_header(ui: &mut egui::Ui) {
+    ui.label("Idx");
+    ui.label("Name");
+    ui.label("Char");
+    ui.label("Equipped");
+    ui.label("Atk");
+    ui.label("Crit");
+    ui.label("Fml");
+    ui.label("Abilities");
+    ui.end_row();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn equip_row(
+    ui: &mut egui::Ui,
+    game: &engine::Game,
+    equip_sel: &mut Option<usize>,
+    idx: usize,
+    e: ffx::EquipItem,
+    editable: bool,
+) {
+    let sel_text = if *equip_sel == Some(idx) {
+        format!("▶ {idx:03}")
+    } else {
+        format!("{idx:03}")
+    };
+    if ui.selectable_label(*equip_sel == Some(idx), sel_text).clicked() {
+        *equip_sel = Some(idx);
+    }
+    if editable && e.character < 7 {
+        let name = ffx::equip_name(&e);
+        let group_char = e.character as usize;
+        let mut sel = e.name as usize;
+        let mut nch = false;
+        egui::ComboBox::from_id_salt(("ename", idx))
+            .selected_text(name)
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for (i, n) in ffx::EQUIP_NAMES[group_char].iter().enumerate() {
+                    if ui.selectable_value(&mut sel, i, *n).changed() {
+                        nch = true;
+                    }
+                }
+            });
+        if nch {
+            if e.occupied == 0 {
+                // creating an item in an empty slot (game may overwrite)
+                ffx::create_equip_item(game, idx, sel as u8, group_char as u8);
+            } else {
+                ffx::write_equip_field(game, idx, 0x00, &(sel as u8));
+            }
+        }
+        let mut c = e.character as usize;
+        let mut cch = false;
+        egui::ComboBox::from_id_salt(("echar", idx))
+            .selected_text(if c < 8 { ffx::CHAR_NAMES[c] } else { "aeon" })
+            .width(80.0)
+            .show_ui(ui, |ui| {
+                for (i, n) in ffx::CHAR_NAMES.iter().enumerate() {
+                    if ui.selectable_value(&mut c, i, *n).changed() {
+                        cch = true;
+                    }
+                }
+            });
+        if cch {
+            if e.occupied == 0 {
+                ffx::create_equip_item(game, idx, e.name, c as u8);
+            } else {
+                ffx::write_equip_field(game, idx, 0x04, &(c as u8));
+            }
+        }
+        let mut eb = e.equipped_by as usize;
+        let mut ebch = false;
+        egui::ComboBox::from_id_salt(("eby", idx))
+            .selected_text(if e.equipped_by == 0xFFFF {
+                "none"
+            } else if eb < 8 {
+                ffx::CHAR_NAMES[eb]
+            } else {
+                "???"
+            })
+            .width(80.0)
+            .show_ui(ui, |ui| {
+                let mut none = eb == 0xFFFF;
+                if ui.selectable_value(&mut none, true, "none").changed() {
+                    eb = 0xFFFF;
+                    ebch = true;
+                }
+                for (i, n) in ffx::CHAR_NAMES.iter().enumerate() {
+                    if ui.selectable_value(&mut eb, i, *n).changed() {
+                        ebch = true;
+                    }
+                }
+            });
+        if ebch && e.occupied != 0 {
+            ffx::write_equip_field(game, idx, 0x06, &(eb as u16));
+        }
+    } else {
+        ui.label(ffx::equip_name(&e));
+        ui.label(if e.character < 8 {
+            ffx::CHAR_NAMES[e.character as usize]
+        } else {
+            "aeon"
+        });
+        ui.label(if e.equipped_by == 0xFFFF {
+            "none"
+        } else if (e.equipped_by as usize) < 8 {
+            ffx::CHAR_NAMES[e.equipped_by as usize]
+        } else {
+            "???"
+        });
+    }
+    ui.label(format!("{}", e.atk));
+    ui.label(format!("{}", e.crit));
+    ui.label(format!("{}", e.dmg_formula));
+    ui.label(
+        e.abilities
+            .iter()
+            .take(e.ability_count as usize)
+            .map(|&a| ffx::auto_ability_name(a))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    ui.end_row();
 }

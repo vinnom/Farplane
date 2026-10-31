@@ -360,6 +360,59 @@ pub fn aeon_name(game: &Game, i: usize) -> String {
     }
 }
 
+// Sphere grid (offset from pattern scan on the current exe; region reads zero
+// until the sphere grid screen is opened in-game — verify live)
+pub const SPHERE_GRID_VA: u64 = 0x16AD8A0;
+pub const SG_NODE_BASE: u64 = SPHERE_GRID_VA + 0x818;
+pub const SG_CURSOR_VA: u64 = SPHERE_GRID_VA + 0x1130C;
+pub const SG_NODE_SIZE: u64 = 40;
+pub const SG_NODE_COUNT: usize = 828;
+
+/// SphereGridNode: NodeType u16 @ +6, ActivatedBy u8 @ +33
+pub fn read_sg_node(game: &Game, idx: usize) -> Option<(u16, u8)> {
+    let b = game.read_bytes(SG_NODE_BASE + idx as u64 * SG_NODE_SIZE, 40)?;
+    Some((
+        u16::from_le_bytes(b[6..8].try_into().unwrap()),
+        b[33],
+    ))
+}
+
+pub fn write_sg_node_type(game: &Game, idx: usize, node_type: u16) {
+    let _ = game.write_val(SG_NODE_BASE + idx as u64 * SG_NODE_SIZE + 6, &node_type);
+}
+
+pub fn write_sg_activation(game: &Game, idx: usize, activated_by: u8) {
+    let _ = game.write_val(SG_NODE_BASE + idx as u64 * SG_NODE_SIZE + 33, &activated_by);
+}
+
+pub fn read_sg_cursor(game: &Game) -> Option<i32> {
+    game.read_val(SG_CURSOR_VA)
+}
+
+// Equipment abilities: u16 ids, 0x8000-based (0xFFFF/0x00FF/0 = none)
+pub fn auto_ability_name(id: u16) -> String {
+    if id == 0xFFFF || id == 0x00FF || id == 0 {
+        "—".into()
+    } else if id >= 0x8000 && (id - 0x8000) < 128 {
+        AUTO_ABILITIES[(id - 0x8000) as usize].into()
+    } else {
+        format!("{id:04X}")
+    }
+}
+
+pub fn write_equip_ability(game: &Game, idx: usize, slot: usize, id: u16) {
+    let _ = game.write_val(EQUIP_VA + idx as u64 * EQUIP_BLOCK + 0x0E + slot as u64 * 2, &id);
+}
+
+/// Create an item in an empty equipment slot: set name + character + occupied.
+/// The game manages this array itself, so it may overwrite — verify live.
+pub fn create_equip_item(game: &Game, idx: usize, name: u8, character: u8) {
+    write_equip_field(game, idx, 0x00, &name);
+    write_equip_field(game, idx, 0x04, &character);
+    write_equip_field(game, idx, 0x02, &1u8);
+    write_equip_field(game, idx, 0x06, &0xFFFFu16);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,6 +495,20 @@ mod tests {
         assert_eq!(OD_MODES.len(), 20);
         assert!(ABILITIES.iter().all(|&(b, _, _)| b < 104)); // 13 bytes × 8 bits
         assert_eq!(AEON_DEFAULTS.len(), 10);
+        assert_eq!(AUTO_ABILITIES.len(), 128);
+        assert_eq!(NODE_TYPES.len(), 127);
+    }
+
+    #[test]
+    fn auto_ability_names() {
+        // live-verified sample from Tidus's Brotherhood (0x8063, 0x8064, 0x802A)
+        assert_eq!(auto_ability_name(0x8063), "Strength +5%");
+        assert_eq!(auto_ability_name(0x8064), "Strength +10%");
+        assert_eq!(auto_ability_name(0x802A), "Waterstrike");
+        assert_eq!(auto_ability_name(0x8000), "Sensor");
+        assert_eq!(auto_ability_name(0xFFFF), "—");
+        assert_eq!(auto_ability_name(0x00FF), "—");
+        assert_eq!(auto_ability_name(0x9000), "9000");
     }
 
     #[test]
