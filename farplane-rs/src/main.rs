@@ -210,7 +210,6 @@ impl App {
             ui.label("read failed");
             return;
         };
-        let ids: Vec<u16> = std::iter::once(0x00FFu16).chain(0x2000..=0x206F).collect();
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("items").striped(true).show(ui, |ui| {
                 ui.label("Slot");
@@ -219,20 +218,20 @@ impl App {
                 ui.end_row();
                 for (slot, &(id, count)) in items.iter().enumerate() {
                     ui.label(format!("{slot:03}"));
-                    let mut sel = ids.iter().position(|&i| i == id).unwrap_or(0);
+                    let mut sel = id;
                     let mut changed = false;
                     egui::ComboBox::from_id_salt(("item", slot))
-                        .selected_text(ffx::item_name(ids[sel]))
+                        .selected_text(ffx::item_name(sel))
                         .width(160.0)
                         .show_ui(ui, |ui| {
-                            for (i, &iid) in ids.iter().enumerate() {
-                                if ui.selectable_value(&mut sel, i, ffx::item_name(iid)).changed() {
+                            for &(iid, n) in ffx::item_names_sorted() {
+                                if ui.selectable_value(&mut sel, iid, n).changed() {
                                     changed = true;
                                 }
                             }
                         });
                     if changed {
-                        ffx::write_item(game, slot, ids[sel], count);
+                        ffx::write_item(game, slot, sel, count);
                     }
                     let mut c = count;
                     if ui.add(egui::DragValue::new(&mut c).range(0..=99)).changed() {
@@ -436,16 +435,73 @@ impl App {
         ui: &mut egui::Ui,
         game: &engine::Game,
     ) {
-        let items: Vec<Option<ffx::EquipItem>> =
-            (0..ffx::EQUIP_SLOTS).map(|i| ffx::read_equip(game, i)).collect();
-        let mut buckets: [Vec<usize>; 18] = std::array::from_fn(|_| Vec::new());
-        for (i, e) in items.iter().enumerate() {
-            if let Some(e) = e {
-                buckets[(e.character.min(17)) as usize].push(i);
+        // detail editor pinned at the bottom of the tab
+        egui::TopBottomPanel::bottom("equip_editor").show_inside(ui, |ui| {
+            let Some(sel) = *equip_sel else {
+                ui.label("Click a slot index (▶) to edit its abilities.");
+                return;
+            };
+            let Some(e) = ffx::read_equip(game, sel) else { return };
+            if e.occupied == 0 {
+                ui.label(format!("Slot {sel} is empty — pick a name in the grid to create an item."));
+                return;
             }
-        }
+            if e.character >= 7 {
+                ui.label(format!("Slot {sel}: display only (Seymour/aeon)."));
+                return;
+            }
+            ui.label(format!(
+                "Slot {sel} — {} ({})",
+                ffx::equip_name(&e),
+                ffx::CHAR_NAMES[(e.character as usize).min(7)]
+            ));
+            ui.horizontal(|ui| {
+                let mut atk = e.atk;
+                if ui.add(egui::DragValue::new(&mut atk).range(0..=255)).changed() {
+                    ffx::write_equip_field(game, sel, 0x09, &atk);
+                }
+                ui.label("Atk");
+                let mut cnt = e.ability_count;
+                if ui.add(egui::DragValue::new(&mut cnt).range(0..=4)).changed() {
+                    ffx::write_equip_field(game, sel, 0x0B, &cnt);
+                    // clear abilities beyond the new count (like the C# panel)
+                    for s in cnt..4u8 {
+                        ffx::write_equip_field(game, sel, 0x0E + s as u64 * 2, &0x00FFu16);
+                    }
+                }
+                ui.label("Ability count");
+            });
+            for slot in 0..4 {
+                let cur = e.abilities[slot];
+                let mut sel_id = cur;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("eab", sel, slot))
+                    .selected_text(ffx::auto_ability_name(sel_id))
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for &(aid, n) in ffx::aa_names_sorted() {
+                            if ui.selectable_value(&mut sel_id, aid, n).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                if changed {
+                    ffx::write_equip_ability(game, sel, slot, sel_id);
+                }
+            }
+        });
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            let items: Vec<Option<ffx::EquipItem>> =
+                (0..ffx::EQUIP_SLOTS).map(|i| ffx::read_equip(game, i)).collect();
+            let mut buckets: [Vec<usize>; 18] = std::array::from_fn(|_| Vec::new());
+            for (i, e) in items.iter().enumerate() {
+                if let Some(e) = e {
+                    buckets[(e.character.min(17)) as usize].push(i);
+                }
+            }
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
             // playable characters 0-6: editable
             for c in 0..=6usize {
                 if buckets[c].is_empty() {
@@ -488,63 +544,8 @@ impl App {
                         });
                     });
             }
+            });
         });
-
-        // detail editor for the selected slot (playable characters only)
-        let Some(sel) = *equip_sel else {
-            ui.separator();
-            ui.label("Click a slot index to edit its abilities.");
-            return;
-        };
-        let Some(e) = ffx::read_equip(game, sel) else { return };
-        if e.occupied == 0 || e.character >= 7 {
-            return;
-        }
-        ui.separator();
-        ui.label(format!(
-            "Slot {sel} — {} ({})",
-            ffx::equip_name(&e),
-            ffx::CHAR_NAMES[(e.character as usize).min(7)]
-        ));
-        ui.horizontal(|ui| {
-            let mut atk = e.atk;
-            if ui.add(egui::DragValue::new(&mut atk).range(0..=255)).changed() {
-                ffx::write_equip_field(game, sel, 0x09, &atk);
-            }
-            ui.label("Atk");
-            let mut cnt = e.ability_count;
-            if ui.add(egui::DragValue::new(&mut cnt).range(0..=4)).changed() {
-                ffx::write_equip_field(game, sel, 0x0B, &cnt);
-            }
-            ui.label("Ability count");
-        });
-        for slot in 0..4 {
-            let cur = e.abilities[slot];
-            let mut sel_id = cur;
-            let mut changed = false;
-            egui::ComboBox::from_id_salt(("eab", sel, slot))
-                .selected_text(ffx::auto_ability_name(sel_id))
-                .width(180.0)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_value(&mut sel_id, 0xFFFF, "— (none)").changed() {
-                        changed = true;
-                    }
-                    for i in 0..128u16 {
-                        if ffx::AUTO_ABILITIES[i as usize] == "????" {
-                            continue;
-                        }
-                        if ui
-                            .selectable_value(&mut sel_id, 0x8000 + i, ffx::AUTO_ABILITIES[i as usize])
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    }
-                });
-            if changed {
-                ffx::write_equip_ability(game, sel, slot, sel_id);
-            }
-        }
     }
 
     fn sphere_grid_panel(&self, ui: &mut egui::Ui, game: &engine::Game) {
@@ -562,8 +563,8 @@ impl App {
                 .selected_text(ffx::NODE_TYPES[sel])
                 .width(160.0)
                 .show_ui(ui, |ui| {
-                    for (i, n) in ffx::NODE_TYPES.iter().enumerate() {
-                        if ui.selectable_value(&mut sel, i, *n).changed() {
+                    for &(tid, n) in ffx::node_types_sorted() {
+                        if ui.selectable_value(&mut sel, tid as usize, n).changed() {
                             changed = true;
                         }
                     }
@@ -621,16 +622,23 @@ fn equip_row(
             .selected_text(name)
             .width(150.0)
             .show_ui(ui, |ui| {
-                for (i, n) in ffx::EQUIP_NAMES[group_char].iter().enumerate() {
-                    if ui.selectable_value(&mut sel, i, *n).changed() {
+                for &(name_idx, n) in ffx::equip_names_sorted(group_char) {
+                    if ui
+                        .selectable_value(&mut sel, name_idx as usize, n)
+                        .changed()
+                    {
                         nch = true;
                     }
                 }
             });
         if nch {
             if e.occupied == 0 {
-                // creating an item in an empty slot (game may overwrite)
-                ffx::create_equip_item(game, idx, sel as u8, group_char as u8);
+                // prefer a full clone from an identical item, else a bare one
+                if let Some(src) = ffx::find_equip_template(game, group_char as u8, sel as u8) {
+                    ffx::clone_equip_item(game, src, idx);
+                } else {
+                    ffx::create_equip_item(game, idx, sel as u8, group_char as u8);
+                }
             } else {
                 ffx::write_equip_field(game, idx, 0x00, &(sel as u8));
             }
@@ -648,11 +656,8 @@ fn equip_row(
                 }
             });
         if cch {
-            if e.occupied == 0 {
-                ffx::create_equip_item(game, idx, e.name, c as u8);
-            } else {
-                ffx::write_equip_field(game, idx, 0x04, &(c as u8));
-            }
+            // occupied item: reassign character; empty slot: just move it
+            ffx::write_equip_field(game, idx, 0x04, &(c as u8));
         }
         let mut eb = e.equipped_by as usize;
         let mut ebch = false;

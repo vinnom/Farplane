@@ -402,15 +402,107 @@ pub fn auto_ability_name(id: u16) -> String {
 
 pub fn write_equip_ability(game: &Game, idx: usize, slot: usize, id: u16) {
     let _ = game.write_val(EQUIP_VA + idx as u64 * EQUIP_BLOCK + 0x0E + slot as u64 * 2, &id);
+    // bump AbilityCount so the game renders the new ability (like the C# panel)
+    if let Some(e) = read_equip(game, idx) {
+        if (slot as u8) >= e.ability_count {
+            let _ = game.write_val(EQUIP_VA + idx as u64 * EQUIP_BLOCK + 0x0B, &(slot as u8 + 1));
+        }
+    }
 }
 
 /// Create an item in an empty equipment slot: set name + character + occupied.
 /// The game manages this array itself, so it may overwrite — verify live.
+/// Produces a bare item (no abilities/appearance); prefer clone_equip_item.
 pub fn create_equip_item(game: &Game, idx: usize, name: u8, character: u8) {
     write_equip_field(game, idx, 0x00, &name);
     write_equip_field(game, idx, 0x04, &character);
     write_equip_field(game, idx, 0x02, &1u8);
     write_equip_field(game, idx, 0x06, &0xFFFFu16);
+}
+
+/// Copy a full equipment block (abilities, appearance, atk) from an existing
+/// slot into an empty one, resetting equipped_by.
+pub fn clone_equip_item(game: &Game, from_idx: usize, to_idx: usize) -> bool {
+    let Some(mut block) =
+        game.read_bytes(EQUIP_VA + from_idx as u64 * EQUIP_BLOCK, EQUIP_BLOCK as usize)
+    else {
+        return false;
+    };
+    block[6..8].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    game.write_bytes(EQUIP_VA + to_idx as u64 * EQUIP_BLOCK, &block).is_ok()
+}
+
+/// First occupied slot with the same (character, name) — a template to clone.
+pub fn find_equip_template(game: &Game, character: u8, name: u8) -> Option<usize> {
+    (0..EQUIP_SLOTS).find(|&idx| {
+        read_equip(game, idx)
+            .is_some_and(|e| e.occupied != 0 && e.character == character && e.name == name)
+    })
+}
+
+// Alphabetically sorted views for the dropdowns (computed once at startup;
+// keeps the original index/id as the value).
+use std::sync::OnceLock;
+
+static EQUIP_ORDER: OnceLock<Vec<Vec<(u8, &'static str)>>> = OnceLock::new();
+pub fn equip_names_sorted(group: usize) -> &'static [(u8, &'static str)] {
+    let v = EQUIP_ORDER.get_or_init(|| {
+        EQUIP_NAMES
+            .iter()
+            .map(|g| {
+                let mut v: Vec<_> = g
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i as u8, *n))
+                    .collect();
+                v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+                v
+            })
+            .collect()
+    });
+    v[group].as_slice()
+}
+
+static ITEM_ORDER: OnceLock<Vec<(u16, &'static str)>> = OnceLock::new();
+pub fn item_names_sorted() -> &'static [(u16, &'static str)] {
+    ITEM_ORDER.get_or_init(|| {
+        let mut v: Vec<_> = ITEM_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (0x2000 + i as u16, *n))
+            .collect();
+        v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        v.insert(0, (0x00FF, "None"));
+        v
+    })
+}
+
+static AA_ORDER: OnceLock<Vec<(u16, &'static str)>> = OnceLock::new();
+pub fn aa_names_sorted() -> &'static [(u16, &'static str)] {
+    AA_ORDER.get_or_init(|| {
+        let mut v: Vec<_> = AUTO_ABILITIES
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n != "????")
+            .map(|(i, n)| (0x8000 + i as u16, *n))
+            .collect();
+        v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        v.insert(0, (0x00FF, "— (none)"));
+        v
+    })
+}
+
+static NODE_ORDER: OnceLock<Vec<(u16, &'static str)>> = OnceLock::new();
+pub fn node_types_sorted() -> &'static [(u16, &'static str)] {
+    NODE_ORDER.get_or_init(|| {
+        let mut v: Vec<_> = NODE_TYPES
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i as u16, *n))
+            .collect();
+        v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        v
+    })
 }
 
 #[cfg(test)]
